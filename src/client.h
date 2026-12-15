@@ -2,7 +2,9 @@
 #include "net.h"
 #include "proto.h"
 #include "tun.h"
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -34,6 +36,7 @@ struct Peer {
     uint64_t last_rx_ms = 0;
     uint64_t connected_at_ms = 0;
     int fail_count = 0;
+    int punch_attempts = 0;
 
     uint32_t session = 0;
     std::vector<uint8_t> aead_key;    // 连接建立时派生一次并缓存
@@ -49,10 +52,52 @@ struct Peer {
     uint64_t data_tx_since_rx_ms = 0;
 };
 
+struct ClientPeerSnapshot {
+    std::string id;
+    uint32_t vip = 0;
+    SocketAddr signaled{0, 0};
+    SocketAddr local{0, 0};
+    SocketAddr active{0, 0};
+    bool has_active = false;
+    bool connected = false;
+    bool encrypted = false;
+    bool has_last_rx = false;
+    uint64_t last_rx_age_ms = 0;
+    int attempts = 0;
+};
+
+struct ClientSnapshot {
+    std::string id;
+    uint32_t vip = 0;
+    SocketAddr server{0, 0};
+    SocketAddr local_addr{0, 0};
+    bool logged_in = false;
+    bool any_connected = false;
+    bool have_observed = false;
+    SocketAddr observed{0, 0};
+    uint64_t uptime_ms = 0;
+    uint64_t tx_bytes = 0;
+    uint64_t rx_bytes = 0;
+    uint64_t tx_packets = 0;
+    uint64_t rx_packets = 0;
+    uint64_t punch_attempts = 0;
+    uint64_t punch_successes = 0;
+    uint64_t resets = 0;
+    uint64_t timeouts = 0;
+    uint64_t drops = 0;
+    std::vector<ClientPeerSnapshot> peers;
+};
+
+using ClientStatusCallback = std::function<void(const ClientSnapshot &)>;
+
 class Client {
 public:
     explicit Client(ClientConfig cfg);
     int run();
+    // 可停止运行（run_flag 为 false 时退出），并周期性回调状态快照。
+    // error 非空时写入启动失败的说明。GUI 使用此接口。
+    int run(const std::atomic<bool> *run_flag, const ClientStatusCallback &on_status,
+            std::string *error);
 
 private:
     // ---- 事件处理 ----
@@ -76,6 +121,8 @@ private:
     void peer_failure(Peer &p, const char *why, uint64_t now);
     void full_reset(const char *why, uint64_t now);
     void mark_connected(Peer &p, const SocketAddr &src, uint64_t now);
+    void begin_punch(Peer &p, uint64_t now);
+    ClientSnapshot make_snapshot(uint64_t now) const;
     void add_candidate(Peer &p, const SocketAddr &a);
     Peer *peer_by_id(const std::string &id);
     Peer *peer_by_vip(uint32_t vip);
@@ -99,4 +146,14 @@ private:
     uint64_t last_full_reset_ms = 0;
     int full_resets = 0;
     uint64_t started_ms = 0;
+
+    // 运行统计（GUI 显示用）
+    uint64_t tx_bytes = 0;
+    uint64_t rx_bytes = 0;
+    uint64_t tx_packets = 0;
+    uint64_t rx_packets = 0;
+    uint64_t punch_attempts = 0;
+    uint64_t punch_successes = 0;
+    uint64_t peer_failures = 0;
+    uint64_t tx_drops = 0;
 };

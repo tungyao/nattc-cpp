@@ -120,6 +120,16 @@ void Client::send_probe(Peer &p, const SocketAddr &dst, uint64_t now) {
     LOG_DEBUG("PROBE -> %s peer=%s", fmt_addr(dst).c_str(), p.id.c_str());
 }
 
+void Client::begin_punch(Peer &p, uint64_t now) {
+    p.connected = false;
+    p.have_data_addr = false;
+    p.punch_started_ms = now;
+    p.last_probe_ms = 0;
+    p.last_reply_ms = 0;
+    p.punch_attempts++;
+    punch_attempts++;
+}
+
 void Client::mark_connected(Peer &p, const SocketAddr &src, uint64_t now) {
     p.connected = true;
     p.have_data_addr = true;
@@ -135,6 +145,7 @@ void Client::mark_connected(Peer &p, const SocketAddr &src, uint64_t now) {
     p.tx_epoch = random_u32();
     p.tx_seq = 0;
     p.data_tx_since_rx = 0;
+    punch_successes++;
     LOG_INFO("Peer %s CONNECTED via %s session=%08X", p.id.c_str(), fmt_addr(src).c_str(), p.session);
 }
 
@@ -153,7 +164,10 @@ void Client::send_data(Peer &p, const uint8_t *pkt, size_t len, uint64_t now) {
     m.epoch = p.tx_epoch;
     m.seq = seq;
     m.ct = std::move(ct);
-    udp.send(p.data_addr, encode_data(m));
+    if (udp.send(p.data_addr, encode_data(m)) >= 0) {
+        tx_packets++;
+        tx_bytes += len;
+    }
     if (p.data_tx_since_rx == 0) p.data_tx_since_rx_ms = now;
     p.data_tx_since_rx++;
     LOG_DEBUG("DATA TX %zu bytes -> %s peer=%s seq=%u", len, fmt_addr(p.data_addr).c_str(), p.id.c_str(), seq);
@@ -161,11 +175,9 @@ void Client::send_data(Peer &p, const uint8_t *pkt, size_t len, uint64_t now) {
 
 void Client::peer_failure(Peer &p, const char *why, uint64_t now) {
     p.fail_count++;
+    peer_failures++;
     LOG_INFO("Peer %s failure #%d/%d (%s)", p.id.c_str(), p.fail_count, PEER_FAILS_BEFORE_FULL_RESET, why);
-    p.connected = false;
-    p.have_data_addr = false;
-    p.punch_started_ms = now;
-    p.last_probe_ms = 0;
+    begin_punch(p, now);
     p.data_tx_since_rx = 0;
     if (p.fail_count >= PEER_FAILS_BEFORE_FULL_RESET) {
         full_reset("repeated peer failures", now);
@@ -201,11 +213,7 @@ void Client::handle_login_ok(const LoginOkMsg &m) {
         LOG_INFO("NAT mapping changed: %s -> %s; re-punching all peers",
                  fmt_addr(observed).c_str(), fmt_addr(m.observed).c_str());
         for (auto &kv : peers) {
-            Peer &p = kv.second;
-            p.connected = false;
-            p.have_data_addr = false;
-            p.punch_started_ms = now;
-            p.last_probe_ms = 0;
+            begin_punch(kv.second, now);
         }
     }
     observed = m.observed;
@@ -221,11 +229,11 @@ void Client::handle_peer_join(const SocketAddr &, const PeerJoinMsg &m) {
         p.vip = m.vip;
         p.signaled = m.addr;
         p.local = m.local_addr;
-        p.punch_started_ms = now;
         add_candidate(p, m.addr);
         add_candidate(p, m.local_addr);
         auto res = peers.emplace(m.id, std::move(p));
         Peer &np = res.first->second;
+        begin_punch(np, now);
         if (m.vip) tun->add_route(m.vip);
         LOG_INFO("Peer %s joined: vip=%u.%u.%u.%u wan=%s lan=%s",
                  m.id.c_str(), (m.vip >> 24) & 0xff, (m.vip >> 16) & 0xff, (m.vip >> 8) & 0xff, m.vip & 0xff,
@@ -242,10 +250,7 @@ void Client::handle_peer_join(const SocketAddr &, const PeerJoinMsg &m) {
     add_candidate(*existing, m.local_addr);
     if (changed && (!existing->connected || now - existing->last_rx_ms > 5000)) {
         LOG_INFO("Peer %s signaled address changed -> %s, re-punching", m.id.c_str(), fmt_addr(m.addr).c_str());
-        existing->connected = false;
-        existing->have_data_addr = false;
-        existing->punch_started_ms = now;
-        existing->last_probe_ms = 0;
+        begin_punch(*existing, now);
     }
 }
 
@@ -312,6 +317,8 @@ void Client::handle_data(const SocketAddr &src, const DataMsg &m) {
         p->data_addr = src;
     }
     tun->write(pt.data(), pt.size());
+    rx_packets++;
+    rx_bytes += pt.size();
     LOG_DEBUG("DATA RX %zu bytes from %s peer=%s seq=%u", pt.size(), fmt_addr(src).c_str(), p->id.c_str(), m.seq);
 }
 
@@ -366,10 +373,12 @@ void Client::handle_tun() {
         if (dst == cfg.vip) { tun->write(buf, n); continue; }
         Peer *p = peer_by_vip(dst);
         if (!p) {
+            tx_drops++;
             LOG_DEBUG("TUN TX dropped: no peer for %u.%u.%u.%u", (dst >> 24) & 0xff, (dst >> 16) & 0xff, (dst >> 8) & 0xff, dst & 0xff);
             continue;
         }
         if (!p->connected) {
+            tx_drops++;
             LOG_DEBUG("TUN TX dropped: peer %s not connected", p->id.c_str());
             continue;
         }
@@ -450,11 +459,62 @@ void Client::tick(uint64_t now) {
     for (auto &kv : peers) tick_peer(kv.second, now);
 }
 
+ClientSnapshot Client::make_snapshot(uint64_t now) const {
+    ClientSnapshot s;
+    s.id = cfg.id;
+    s.vip = cfg.vip;
+    s.server = cfg.server;
+    s.local_addr = local_addr;
+    s.logged_in = logged_in;
+    s.any_connected = any_connected();
+    s.have_observed = have_observed;
+    s.observed = observed;
+    s.uptime_ms = (started_ms != 0 && now >= started_ms) ? (now - started_ms) : 0;
+    s.tx_bytes = tx_bytes;
+    s.rx_bytes = rx_bytes;
+    s.tx_packets = tx_packets;
+    s.rx_packets = rx_packets;
+    s.punch_attempts = punch_attempts;
+    s.punch_successes = punch_successes;
+    s.resets = (uint64_t)full_resets;
+    s.timeouts = peer_failures;
+    s.drops = tx_drops;
+    for (auto &kv : peers) {
+        const Peer &p = kv.second;
+        ClientPeerSnapshot ps;
+        ps.id = p.id;
+        ps.vip = p.vip;
+        ps.signaled = p.signaled;
+        ps.local = p.local;
+        ps.has_active = p.have_data_addr;
+        ps.active = p.data_addr;
+        ps.connected = p.connected;
+        ps.encrypted = p.connected && !p.aead_key.empty();
+        ps.has_last_rx = p.last_rx_ms != 0;
+        ps.last_rx_age_ms = (p.last_rx_ms != 0 && now >= p.last_rx_ms) ? (now - p.last_rx_ms) : 0;
+        ps.attempts = p.punch_attempts;
+        s.peers.push_back(std::move(ps));
+    }
+    return s;
+}
+
 int Client::run() {
+    return run(nullptr, {}, nullptr);
+}
+
+int Client::run(const std::atomic<bool> *run_flag, const ClientStatusCallback &on_status,
+                std::string *error) {
     g_debug = cfg.debug;
     tun = TunDevice::create("tun_" + cfg.id, cfg.vip, cfg.mtu);
-    if (!tun) return 1;
-    if (!udp.bind(0)) { LOG_ERROR("cannot bind UDP socket"); return 1; }
+    if (!tun) {
+        if (error) *error = "无法创建 TUN 适配器（请确认 wintun.dll 与 exe 同目录并以管理员身份运行）";
+        return 1;
+    }
+    if (!udp.bind(0)) {
+        if (error) *error = "无法绑定 UDP 套接字";
+        LOG_ERROR("cannot bind UDP socket");
+        return 1;
+    }
     local_addr = udp.local_addr();
     local_addr.ip = local_ip_toward(cfg.server);
     LOG_INFO("Client %s VIP %u.%u.%u.%u local %s", cfg.id.c_str(),
@@ -463,10 +523,24 @@ int Client::run() {
     started_ms = now_ms();
     send_login(started_ms);
 
-    for (;;) {
+    auto keep_running = [&]() {
+        return !run_flag || run_flag->load(std::memory_order_relaxed);
+    };
+    uint64_t last_cb = started_ms;
+    if (on_status) on_status(make_snapshot(started_ms));
+    while (keep_running()) {
         int mask = wait_io(tun->poll_fd(), udp.raw_fd(), 50);
+        if (!keep_running()) break;
         if (mask & IO_UDP) handle_udp();
         if (mask & IO_TUN) handle_tun();
-        tick(now_ms());
+        uint64_t now = now_ms();
+        tick(now);
+        if (on_status && now - last_cb >= 250) {
+            on_status(make_snapshot(now));
+            last_cb = now;
+        }
     }
+    for (auto &kv : peers) tun->del_route(kv.second.vip);
+    peers.clear();
+    return 0;
 }

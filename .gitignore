@@ -3,6 +3,8 @@
 /p2p_client
 /p2p_client.exe
 /p2p_client_aarch64
+/p2p_gui.exe
 # windows package artifacts
 /dist/windows.zip
 /dist/windows/p2p_client.exe
+/dist/windows/p2p_gui.exe
