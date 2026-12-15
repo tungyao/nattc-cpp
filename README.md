@@ -54,8 +54,8 @@ Windows 原生桌面客户端（管理员运行，`wintun.dll` 放在 exe 同目
 p2p_gui.exe
 ```
 
-首次打开填写 Peer ID、虚拟 IP、服务器 IP/端口和共享密钥；默认服务器端口为
-`<server-ip>:10020`。配置与旧版 Rust 桌面客户端相同，均为
+首次打开填写 Peer ID、虚拟 IP、服务器 IP/端口和共享密钥；默认服务器填
+`127.0.0.1`，端口 `10020`（请按实际部署修改）。配置与旧版 Rust 桌面客户端相同，均为
 `%APPDATA%\nattc\client.conf`（密钥 DPAPI 加密），可直接沿用旧配置。
 
 ## 测试
