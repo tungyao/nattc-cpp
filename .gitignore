@@ -1,0 +1,8 @@
+# build outputs
+/p2p_server
+/p2p_client
+/p2p_client.exe
+/p2p_client_aarch64
+# windows package artifacts
+/dist/windows.zip
+/dist/windows/p2p_client.exe
